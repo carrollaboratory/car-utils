@@ -3,12 +3,80 @@ import importlib
 import importlib.util
 import logging
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import requests
-from sqlalchemy import create_engine, select
+from sqlalchemy import Column, MetaData, Table, Text, create_engine, select
 from sqlalchemy.inspection import inspect
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.sql.sqltypes import Enum
+
+
+def warehouse_name(name: str) -> str:
+    """Name a LinkML gen-sqla table or column gets in the dbt-built warehouse.
+
+    The warehouse keeps the LinkML SQL generator's names, including the
+    underscores it adds for generated link tables and their backref columns,
+    and drops case: `AccessPolicy` -> `accesspolicy`,
+    `ActivityDefinition_external_id` -> `activitydefinition_external_id`,
+    `ActivityDefinition_activity_definition_id` ->
+    `activitydefinition_activity_definition_id`. All-lowercase names need no
+    quoting and behave the same in PostgreSQL and DuckDB.
+    """
+    return name.lower()
+
+
+def prefixed_name(table_prefix: str, name: str) -> str:
+    """Apply a table prefix: a format string with `{}` (`"tgt_{}"`), or a
+    plain prefix (`"tgt_"`), which is prepended."""
+    if "{}" in table_prefix:
+        return table_prefix.format(name)
+    return table_prefix + name
+
+
+def warehouse_metadata(
+    source: MetaData,
+    schema: str | None = None,
+    table_prefix: str = "{}",
+    exclude: Iterable[str] = (),
+    name: Callable[[str], str] = warehouse_name,
+) -> MetaData:
+    """Copy `source`'s tables into new MetaData in warehouse shape.
+
+    The warehouse is built by dbt, so it has none of the DDL extras LinkML's
+    SQLAlchemy model carries. Each table and column is renamed with `name`
+    (then `table_prefix`), native enums become `Text`, and foreign keys,
+    indexes and autoincrement sequences are dropped. Primary keys and
+    nullability are kept: they hold for the data even where the warehouse
+    only tests them. Column keys keep their model names, so rows keyed by
+    the model's attribute names insert unchanged.
+
+    `exclude` lists tables to leave out, by model or warehouse name (e.g.
+    LinkML generator artifacts such as `Any` or `Record_external_id`). `source` itself is not
+    modified, so the result can live alongside the original model.
+    """
+    excluded = set(exclude)
+    target = MetaData(schema=schema)
+    # By name, not source.sorted_tables: the copy has no FKs to order by, and
+    # LinkML models can contain FK cycles (sorted_tables warns on those).
+    for key in sorted(source.tables):
+        table = source.tables[key]
+        if table.name in excluded or name(table.name) in excluded:
+            continue
+        columns = [
+            Column(
+                name(column.name),
+                Text() if isinstance(column.type, Enum) else column.type,
+                key=column.key,
+                primary_key=column.primary_key,
+                nullable=column.nullable,
+                autoincrement=False,
+            )
+            for column in table.columns
+        ]
+        Table(prefixed_name(table_prefix, name(table.name)), target, *columns)
+    return target
 
 
 def get_local_git_sha(file_path: Path):
@@ -96,6 +164,7 @@ class LinkMLModelLoader:
         table_prefix="tgt_",
         schema_name=None,
         staging_dir=None,
+        lowercase_columns=True,
     ):
         """
         Initialize the loader.
@@ -107,10 +176,14 @@ class LinkMLModelLoader:
                 (model_filename) or fetched from GitHub (model_source,
                 model_filename, source_ref). Mutually exclusive with
                 model_import_path.
-            table_prefix: DBT table prefix (default: 'tgt_')
+            table_prefix: DBT table prefix, either a format string such as
+                'tgt_{}' or a plain prefix such as 'tgt_' (default: 'tgt_')
             schema_name: Database schema (default: None)
             staging_dir: where GitHub-sourced model files are cached
                 (default: DEFAULT_STAGING_DIR, relative to cwd)
+            lowercase_columns: also rename columns to their warehouse names
+                (see `warehouse_name`). ORM attribute names don't change.
+                (default: True)
         """
         self.github_repository = None
         self.model_file_path = None
@@ -151,24 +224,17 @@ class LinkMLModelLoader:
         self.database_url = database_url
         self.table_prefix = table_prefix
         self.schema_name = schema_name
+        self.lowercase_columns = lowercase_columns
         self.module = None
         self.engine = None
         self.Session = None
 
     @property
-    def _conn_dialect(self):
-        module_name = type(self.dbconn).__module__
-
-        if "duckdb" in module_name:
-            return "duckdb"
-
-        if "sqlite" in module_name:
-            return "sqlite"
-
-        if "psycopg" in module_name:
-            return "postgresql"
-
-        raise TypeError(f"Unsupported database connection type: {module_name}")
+    def dialect(self) -> str:
+        """The engine's dialect name, e.g. 'postgresql', 'duckdb', 'sqlite'."""
+        if self.engine is None:
+            raise RuntimeError("Models not loaded. Call load() first.")
+        return self.engine.dialect.name
 
     def load(self):
         """Load the models and set up database connection."""
@@ -209,12 +275,17 @@ class LinkMLModelLoader:
             patched_count = 0
             for table in list(module.Base.metadata.tables.values()):
                 original_name = table.name
-                new_name = self.table_prefix.format(original_name.lower())
+                new_name = prefixed_name(
+                    self.table_prefix, warehouse_name(original_name)
+                )
                 logging.debug(f"  Patching table: '{original_name}' -> '{new_name}'")
                 table.name = new_name
                 patched_count += 1
                 if self.schema_name:
                     table.schema = self.schema_name
+                if self.lowercase_columns:
+                    for column in table.columns:
+                        column.name = warehouse_name(column.name)
             logging.info(f"{patched_count} tables patched")
         else:
             logging.warning(f"Module '{module_name}' does not have Base.metadata")

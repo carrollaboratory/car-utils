@@ -1,9 +1,26 @@
 # `LinkMLModelLoader`
 
 `car_utils.linkml.LinkMLModelLoader` attaches a LinkML-generated SQLAlchemy
-model to a database connection, renaming its tables (and optionally its
-schema) to match what your loading job actually needs -- for example, dbt's
-`tgt_`-prefixed staging tables.
+model to a database connection, renaming its tables and columns (and
+optionally its schema) to match what your loading job actually needs -- for
+example, dbt's `tgt_`-prefixed staging tables.
+
+## Warehouse names
+
+The dbt-built warehouse keeps LinkML's SQL generator names, including the
+underscores it adds for generated link tables and their backref columns, but
+drops case. `warehouse_name()` is that rule:
+
+| LinkML gen-sqla | Warehouse |
+|---|---|
+| table `AccessPolicy` | `accesspolicy` |
+| table `ActivityDefinition_external_id` | `activitydefinition_external_id` |
+| column `ActivityDefinition_activity_definition_id` | `activitydefinition_activity_definition_id` |
+
+All-lowercase names need no quoting and behave the same in PostgreSQL and
+DuckDB. The loader applies it to every table and (by default) every column;
+ORM attribute names stay as the model defines them, so
+`StudyProgram.Study_study_id` still works and reads column `study_study_id`.
 
 It does **not** create tables. The database must already have the target
 tables (matching the prefixed/schema-qualified names it patches to) before
@@ -92,9 +109,10 @@ for widget in loader.stream("Widget", chunksize=1000):
 | `database_url` | SQLAlchemy database URL, e.g. `postgresql://user:pass@host/db`. |
 | `model_import_path` | Dotted import path to the installed model module (what you get from a wheel install). Mutually exclusive with `model_as_file`. |
 | `model_as_file` | Dict describing a model file instead of an installed package -- see [Loading from a file](#loading-from-a-file-instead-of-a-wheel) below. Mutually exclusive with `model_import_path`. |
-| `table_prefix` | Format string applied to each table name, e.g. `"tgt_{}"`. Default is `"tgt_"` -- **must contain a `{}` placeholder to work** (see Gotchas). |
+| `table_prefix` | Applied to each (lowercased) table name: a format string such as `"tgt_{}"`, or a plain prefix such as `"tgt_"`, which is prepended. Default `"tgt_"`. Use `"{}"` for no prefix. |
 | `schema_name` | Database schema to assign to the model's tables. Default `None` (use whatever the model's metadata already specifies). |
 | `staging_dir` | Where GitHub-sourced model files are cached, only relevant to the `model_as_file` + `model_source` path. Default `"staging"` (relative to cwd). |
+| `lowercase_columns` | Rename columns to their warehouse names too. Default `True`; pass `False` for a database that kept gen-sqla's mixed-case columns. |
 
 ## Methods
 
@@ -110,9 +128,28 @@ for widget in loader.stream("Widget", chunksize=1000):
   from the named model's table in chunks, using a `stream_results` cursor.
   Use this instead of `create_session()` + a manual query when reading a
   large existing table.
+- **`.dialect`** -- the engine's dialect name (`"postgresql"`, `"duckdb"`,
+  `"sqlite"`, ...). Available after `.load()`.
 
 Also exported from `car_utils`, independently useful:
 
+- **`warehouse_name(name)`** -- the warehouse naming rule above.
+- **`warehouse_metadata(source, schema=None, table_prefix="{}", exclude=())`**
+  -- a copy of a model's `MetaData` in warehouse shape, for creating tables
+  that look like the dbt-built ones (test fixtures, local copies): warehouse
+  names, native enums as `Text`, no foreign keys, indexes or autoincrement
+  sequences. Primary keys and nullability are kept. Column keys keep the
+  model's names, so rows keyed by model attribute names insert unchanged.
+  `exclude` takes model or warehouse table names (e.g. `["Any", "Record",
+  "Record_external_id"]`). The source metadata is not modified.
+
+  ```python
+  from common_access_model.datamodel.common_access_model_sqla import metadata
+
+  wh = warehouse_metadata(metadata, schema="dev_include_access",
+                          exclude=["Any", "Record", "Record_external_id"])
+  wh.create_all(engine)
+  ```
 - **`get_model_pk(model_class)`** -- returns the list of primary-key column
   names for an ORM class.
 - **`sync_github_file(owner, repo, path, ref="main", local_filepath=None)`**
@@ -121,23 +158,6 @@ Also exported from `car_utils`, independently useful:
   path; exposed because it's independently useful.
 
 ## Gotchas
-
-### `table_prefix` needs a `{}` placeholder
-
-`table_prefix` is used as a format string: `table_prefix.format(table_name)`.
-If you pass a plain string with no `{}` in it -- including the **default**,
-`"tgt_"` -- `str.format()` silently ignores the argument and *every table
-collapses to that literal string*:
-
-```python
->>> "tgt_".format("widget")
-'tgt_'
->>> "tgt_{}".format("widget")
-'tgt_widget'
-```
-
-Always pass an explicit `table_prefix="tgt_{}"` (or whatever prefix you
-need) rather than relying on the default.
 
 ### Loading the same `model_import_path` twice in one process
 

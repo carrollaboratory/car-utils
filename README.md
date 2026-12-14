@@ -18,7 +18,10 @@ assumptions, etc.) belongs in the tool that owns that domain.
   LinkML-generated SQLAlchemy model to a database and patching table
   names/schema to match what dbt produced. Also `get_model_pk()` and
   `sync_github_file()` (used internally, exposed since they're independently
-  useful). See the class docstring for a real limitation around reusing a
+  useful). `warehouse_name()` is the dbt warehouse naming rule (LinkML
+  gen-sqla names, lowercased), and `warehouse_metadata()` copies a model's
+  tables in warehouse shape (lowercase names, enums as text, no FKs) for
+  creating warehouse-like tables. See the class docstring for a real limitation around reusing a
   loader with `model_import_path` more than once per process.
 
 ## Install

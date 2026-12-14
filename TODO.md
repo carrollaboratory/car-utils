@@ -15,6 +15,13 @@ real bugs were fixed during the port, not just carried over:
   doesn't have a real file descriptor (pytest's captured stdin, some
   CI/subprocess setups) instead of just returning `False`. Now caught.
 
+## Fixed later
+
+- A `table_prefix` without `{}` (including the default `"tgt_"`) renamed
+  every table to that literal string. A plain prefix is now prepended.
+- `_conn_dialect` read a `self.dbconn` that never existed; replaced by the
+  `dialect` property (from the engine).
+
 ## Known limitation, not a bug
 
 Loading the same `model_import_path` twice in one process compounds the
